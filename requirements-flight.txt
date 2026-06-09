@@ -1,0 +1,10 @@
+# On-board (Raspberry Pi) dependencies. Use the headless contrib build to save space.
+numpy>=1.24
+opencv-contrib-python-headless>=4.7
+PyYAML>=6.0
+# Peripheral drivers -- the ONLY hardware deps; uncomment/pin to your unit.
+# Each maps 1:1 to a wiring point tagged ">>> INTEGRAR HARDWARE" (see INTEGRACION.md).
+# picamera2            # CSI Pi Camera v2 (IMX219)  -> camera.csi_port
+# pyserial             # Javad GNSS (serial)        -> gps.port
+# pyserial             # radio downlink             -> comms.downlink_port
+# smbus2               # I2C IMU                    -> imu.port / imu.address

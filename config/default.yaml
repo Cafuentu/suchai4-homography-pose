@@ -1,0 +1,271 @@
+# =============================================================================
+# homopose - default configuration (SUCHAI-4 homography pose-estimation payload)
+# -----------------------------------------------------------------------------
+# Every value here can be overridden at runtime by an uplinked patch
+# (see homopose.config.Config.apply_patch). Keep this file as the on-ground
+# source of truth; uplink only the deltas you need to change in flight.
+# =============================================================================
+
+mission:
+  name: "SUCHAI-4 / homopose"
+  daylight_only: true            # skip captures on the night side of the orbit
+
+# --- 1. INPUTS -----------------------------------------------------------------
+camera:
+  # Raspberry Pi Camera v2 (Sony IMX219). We assume NOMINAL (uncalibrated)
+  # intrinsics scaled to the capture resolution -- see homopose/inputs/camera.py.
+  model: "imx219"
+  csi_port: 0                    # CSI ribbon connector index on the RPi
+  capture_width: 1640            # 2x2 binned mode (good SNR, low storage)
+  capture_height: 1232
+  # Nominal sensor geometry (datasheet), used to build K if no calibration file:
+  focal_length_mm: 3.04
+  pixel_size_um: 1.12
+  sensor_full_width_px: 3280
+  sensor_full_height_px: 2464
+  calibration_file: null         # path to a real calib .yaml -> overrides nominal K
+  jpeg_quality: 85               # storage budget knob
+
+trigger:
+  # Only keep a frame when its mean grey level falls inside this band:
+  #   < low   -> dark side / ocean / space  (discard)
+  #   > high  -> saturated cloud deck        (discard)
+  grey_low: 90
+  grey_high: 120
+  metric: "mean"                 # mean | median
+
+gps:
+  # Javad TRE-G2P / TRIUMPH receiver. DEFERRABLE onboard: the pose is monocular
+  # and does NOT need GPS. Position is the VALIDATION reference and the precision
+  # correlation is PPK (post-processed ON GROUND). Default OFF -> the payload only
+  # timestamps captures (bus-synced OBC clock) and ground correlates with bus
+  # telemetry. Set enabled:true only for an onboard quick-look te/re.
+  enabled: false
+  port: "/dev/ttyUSB0"           # or /dev/ttyAMA0 if wired to the RPi UART header
+  baudrate: 115200
+  protocol: "nmea"               # nmea | greis  (Javad native)
+  read_timeout_s: 1.0
+
+imu:
+  # DEFERRABLE onboard (see gps). Attitude is the validation reference; default
+  # OFF -> attitude comes from the bus telemetry, correlated on ground by timestamp.
+  enabled: false
+  bus: "i2c"                     # i2c | serial
+  port: "/dev/i2c-1"             # I2C-1 on the RPi 40-pin header (GPIO2/GPIO3)
+  address: 0x68                  # typical MPU/ICM address; set to your unit
+  sample_rate_hz: 100
+
+# --- 2. ACQUISITION (sequence, not video) -------------------------------------
+acquisition:
+  frames_per_burst: 5            # 5 frames spaced at the cadence -> 4 consecutive
+                                 # pairs. The burst window is (N-1)*cadence,
+                                 # derived by orbit/scheduler (~120 s here); the OBC
+                                 # must trigger a capture every cadence_s.
+  target_overlap: 0.70           # desired frame-to-frame overlap (0-1) -> cadence
+  min_overlap: 0.40              # below this, the pair is useless for homography
+  burst_seconds_margin: 15.0     # slack added to (N-1)*cadence for the time cap
+  storage_budget_mb: 50.0        # per-burst raw-frame guard (stop burst if exceeded)
+  storage_cap_gb: 0.5            # MISSION-level hard cap for saved evidence imagery
+                                 # (ring buffer: overwrites oldest; never blocks metrics)
+  output_dir: "captures"
+
+# --- 3. ALGORITHM PIPELINE ----------------------------------------------------
+pipeline:
+  # FLIGHT variant: the deterministic geometric estimator only (reproducible /
+  # testable on the ground; +robust to cloud false positives than PROSAC; its
+  # ~16 ms/pair is irrelevant at 30 s cadence). The 5-way comparison that chose it
+  # is the ground experiment -> analysis.experiment_variants.
+  variants:
+    - {name: "orb_bf_geometric",     matcher: "bf",    gms: false, robust: "geometric"}
+
+  # Onboard ROI: detect features only in the central fraction of the frame.
+  # Mitigates Earth-curvature parallax (drops the high-off-nadir ring, stage 2)
+  # and saves compute. 1.0 = whole frame (the ground experiment uses 1.0).
+  roi_fraction: 0.6
+
+  orb:
+    n_features: 2000
+    scale_factor: 1.2
+    n_levels: 8
+    fast_threshold: 20
+  match:
+    lowe_ratio: 0.75             # ratio test for FLANN/BF-knn
+    cross_check_bf: false        # must be false when using knn ratio test
+  robust:
+    reproj_threshold_px: 3.0     # inlier threshold for homography
+    confidence: 0.999
+    max_iters: 2000
+  quality_gate:
+    min_inliers: 20
+    min_inlier_ratio: 0.30       # below -> flag as likely-false, log but drop pose
+    max_condition_number: 1.0e7  # reject degenerate H
+
+# --- 4. POSE & FUSION ---------------------------------------------------------
+pose:
+  nadir_prior: true              # disambiguate H decomposition toward nadir-pointing
+  nadir_cone_deg: 25.0           # accept decompositions within this cone of nadir
+  ground_plane_normal: [0.0, 0.0, 1.0]
+
+# --- 5. ORBIT / SCHEDULER -----------------------------------------------------
+orbit:
+  altitude_km: 590.0             # SUCHAI-4 SSO altitude
+  earth_radius_km: 6371.0
+  mu_km3_s2: 398600.4418
+  # Repeat-ground-track target: full coverage + return near start.
+  # Leave null to let the scheduler estimate from altitude; override from ground.
+  repeat_days: null
+
+# --- COMMS --------------------------------------------------------------------
+# 3-layer automatic downlink, strict priority: (1) metrics + estimated H ->
+# (2) per-pair matches blobs -> (3) evidence imagery (FIFO queue). All knobs
+# uplink-patchable.
+comms:
+  downlink_port: "/dev/ttyS0"    # OBC <-> radio link (set to your bus)
+  max_packet_bytes: 400          # one pose-bearing record (~327 B: H+q+tdir) per
+                                 # packet. MUST be <= radio MTU. If the link caps
+                                 # at 256 B, drop q/tdir (redundant with H+K) ->
+                                 # an H-only record is ~237 B. Binary blobs
+                                 # (matches/imagery) are chunked to this size too.
+  send_matches: true             # layer 2: serialize each pair's correspondences
+                                 # (uint16 coords + inlier bitfield, ~2-8 KB/pair)
+  image_auto_downlink: true      # layer 3: evidence JPEGs auto-drain FIFO each
+                                 # pass (full-res originals stay on-request)
+  images_per_pass: 1             # max images sent per pass (link-budget guard:
+                                 # one downlink copy fits a UHF 9600 bps pass)
+  downlink_scale: 0.5            # downlink copy: resize factor vs the original
+  downlink_jpeg_quality: 60      # downlink copy: JPEG quality (target ~150-250 KB)
+  radio_ack: false               # does the radio confirm blob reception? ACK ->
+                                 # image freed from the ring buffer; without ACK
+                                 # images stay until recency eviction or a ground
+                                 # requeue command:
+                                 #   uplink {"cmd":{"requeue_images":"all"}}  or
+                                 #   {"cmd":{"requeue_images":["ev_... .jpg"]}}
+                                 # (comms.apply_uplink; named files also fetch
+                                 # the on-request originals)
+
+# --- 6. ANALYSIS (ground-only comparative study) ------------------------------
+# Parameters for scripts/run_analysis.py: the reproducible sweep of the 5
+# variants over a synthetic LEO sequence (no flight data needed). Ground-only,
+# but kept here -- and uplink-patchable -- so thresholds can be retuned remotely.
+analysis:
+  output_dir: "analysis_out"     # tables, comparison figure, representative imgs
+
+  # The 5 variants of the comparative study. The analysis scripts patch these
+  # into pipeline.variants (flight runs only the geometric one) and use the full
+  # frame (roi_fraction=1.0) to characterise the raw effect of each problem.
+  experiment_variants:
+    - {name: "orb_bf_prosac",        matcher: "bf",    gms: false, robust: "prosac"}
+    - {name: "orb_bf_gms_prosac",    matcher: "bf",    gms: true,  robust: "prosac"}
+    - {name: "orb_flann_prosac",     matcher: "flann", gms: false, robust: "prosac"}
+    - {name: "orb_flann_gms_prosac", matcher: "flann", gms: true,  robust: "prosac"}
+    - {name: "orb_bf_geometric",     matcher: "bf",    gms: false, robust: "geometric"}
+
+  # Synthetic LEO scene. Frames are rendered in memory from one ground canvas by
+  # the KNOWN camera motion, so translation direction + rotation are ground truth.
+  # Scale is unobservable from a monocular homography, so scene units are
+  # arbitrary; only directions/angles are compared. Along-track shift is DERIVED
+  # from camera FOV + acquisition.target_overlap (-> baseline/altitude ~0.35).
+  scene:
+    seed: 7                       # reproducible texture + geometry
+    n_frames: 6                   # 6 frames -> 5 consecutive pairs
+    camera_height_units: 1000.0   # camera-to-ground distance (scene units ~ m)
+    cross_track_frac: 0.05        # cross-track motion as fraction of along-track
+    rotation_per_frame_deg: 1.0   # small attitude change/frame (NOT rotation-pure)
+    ref_lat_deg: -33.45           # reference ground point (only sets GT frame)
+    ref_lon_deg: -70.66
+    ref_alt_m: 590000.0
+
+  # Open-problem injectors. ALL OFF here (Etapa 0 = clean baseline); each is
+  # switched on one at a time in the later stages of the study.
+  degradations:
+    rolling_shutter: false        # IMX219 row-time smear at 6.93 km/s  (stage 1)
+    curvature: false              # planar-assumption break over ~700 km (stage 2)
+    sync: false                   # exposure<->GPS/IMU desync, 1 ms ~ 7 m (stage 3)
+    clouds: false                 # bright blobs in the 90-120 band      (stage 4)
+
+  # Stage 1 -- rolling shutter. The IMX219 reads rows sequentially, so row r is
+  # exposed at t_r = r * row_time while the ground sweeps past at v_px ~= v_gnd /
+  # GSD (GSD = altitude / fx). That shifts each row along-track by v_px * t_r ->
+  # an along-track stretch/shear. row_time is sensor-mode-dependent and unknown
+  # in flight, so it is SWEPT. Same warp on both frames (common-mode = physical);
+  # 'differential' flips it on alternate frames to bound the worst case.
+  rolling_shutter:
+    row_time_us: 20.0             # active value (the sweep overrides this)
+    sweep_us: [10, 20, 30, 40, 50, 100, 200]   # last two exceed the realistic
+                                  # 10-50 us band, to locate where it WOULD bite
+    differential: false           # false = common-mode (cancels to 1st order)
+    readout_top_to_bottom: true   # row index increases with exposure time
+    attitude_rate_deg_s: 0.0      # optional rotational RS term; OFF by default
+
+  # Stage 2 -- planar assumption vs Earth curvature. The ground is modelled as a
+  # real sphere (orbit.earth_radius_km). The injector ray-casts each pixel to the
+  # sphere and resamples, so points away from nadir drop by sag = rho^2/(2R) and
+  # acquire an inter-view parallax mu ~= fx * baseline * sag / altitude^2 that NO
+  # single homography absorbs (inherently differential -- no common/diff toggle).
+  # The sweep is the central FOV fraction processed (-> off-nadir / half-swath):
+  # it locates the off-nadir angle at which the plane assumption breaks, and the
+  # crop-to-centre mitigation is read straight off the same curve.
+  curvature:
+    swath_fraction_sweep: [0.2, 0.4, 0.6, 0.8, 1.0]   # central fraction of the FOV
+    terrain_relief_units: 0.0     # optional DEM-like relief; OFF (curvature dominates)
+
+  # Stage 3 -- exposure <-> GPS/IMU synchronization. A timing offset dt means the
+  # GPS/IMU ground truth is sampled at t+dt, not at the exposure t. Position error
+  # v*dt is ~along the baseline (unobservable scale) so te stays tiny; the
+  # dominant term is the attitude error omega*dt (omega = attitude RATE). The rate
+  # is flight-mode-dependent and unknown, so BOTH dt and omega are swept. A
+  # CONSTANT offset shared by both frames cancels in the relative rotation; random
+  # per-frame JITTER leaves a residual. Corrupts the GT only, never the image.
+  sync:
+    offset_ms: 0.0                # active timing offset (swept)
+    attitude_rate_deg_s: 0.062    # active slew rate (swept); 0.062 = orbital nadir-hold
+    mode: "jitter"                # constant | jitter (per-frame random, seeded)
+    offset_sweep_ms: [1, 5, 10, 50, 100, 500]
+    rate_sweep_deg_s: [0.062, 1.0, 5.0, 10.0]   # nadir-hold -> aggressive slew
+    slew_axis: [0.0, 0.0, 1.0]    # camera-frame slew axis. Default = optical axis,
+                                  # aligned with the inter-frame attitude change so
+                                  # the timing error couples DIRECTLY into re
+                                  # (re = omega*|d(dt)|); a perpendicular axis
+                                  # couples in quadrature -> milder, so this is the
+                                  # conservative choice for a tolerance bound.
+    jitter_seed: 13
+
+  # Stage 4 -- clouds / false positives. Bright, INTERNALLY TEXTURED blobs (so ORB
+  # detects and matches them -> real false correspondences, not just bright spots).
+  # They sit at cloud altitude (~10 km), so they carry a parallax mu = fx*(B/Z)*
+  # (dZ/Z) ~ 8 px vs the ground plus wind advection -> a coherent WRONG motion that
+  # a homography cannot absorb. The danger is the robust stage's consensus flipping
+  # onto the cloud motion at high coverage (breakdown). Partial cloud keeps the mean
+  # in the 90-120 trigger band; above it the gate rejects the frame on its own.
+  clouds:
+    coverage: 0.2                 # active cloud area fraction (swept)
+    coverage_sweep: [0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6]   # realistic <=0.4; >0.5 to find breakdown
+    radius_px: 55                 # cloud blob radius
+    layout: "scattered"           # scattered | clustered (tests GMS behaviour)
+    cloud_altitude_km: 10.0       # -> parallax vs the ground
+    wind_m_s: 20.0                # advection (10-50 m/s realistic)
+    base_mean: 105.0              # normalize land brightness into the trigger band
+    seed: 23
+
+  # Explicit PASS/FAIL criterion per variant. A pair "passes" if it is accepted
+  # by the quality gate AND meets every bound below; a variant PASSES if at least
+  # `pass_fraction` of its accepted pairs pass. Rationale in docs/ANALYSIS.md.
+  criterion:
+    trans_dir_err_deg_max: 10.0   # honest PASS w/ nominal K + parallax; relax to 15
+    rot_err_deg_max: 3.0          # IMU attitude floor; set to the flight IMU spec
+    median_transfer_err_px_max: 3.0   # ~0.18% of 1640 px width; inlier-fit quality
+    inlier_ratio_min: 0.40        # realistic for ORB @70% overlap; separates BF/FLANN
+    condition_number_max: 1000000.0  # data-driven (~3x p90 of cond among pairs
+                                  # passing the other metrics in the Etapa 0 run;
+                                  # a pixel-domain H conditions at ~2.5e5 here).
+                                  # run_analysis prints an updated suggestion each run
+    pass_fraction: 0.70           # consistency bar for ranking; 0.80 for flight-grade
+
+  # Representative imagery: NOT the sequence -- only 1-2 best-evidence annotated
+  # pairs per run (drawn matches/inliers + projected H polygon + variant label),
+  # JPEG, capped by a storage budget, with a minimal index.csv.
+  images:
+    max_per_run: 2                # how many annotated pairs to keep total
+    budget_mb: 5.0               # hard storage cap for saved imagery
+    jpeg_quality: 85
+    select_by: "inlier_ratio"     # inlier_ratio | coverage -> "best evidence"
